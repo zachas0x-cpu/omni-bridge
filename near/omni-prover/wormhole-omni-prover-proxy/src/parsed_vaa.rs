@@ -145,6 +145,17 @@ fn require_emitter_chain(
     }
 }
 
+fn require_emitter_chain_with_warn(
+    address: &OmniAddress,
+    emitter_chain: ChainKind,
+    field: &str,
+) -> Result<(), String> {
+    require_emitter_chain(address, emitter_chain, field).map_err(|err| {
+        env::log_str(&format!("WARN: {err}; rejecting proof"));
+        err
+    })
+}
+
 #[derive(Debug, BorshDeserialize)]
 struct DeployTokenWh {
     payload_type: ProofKind,
@@ -173,6 +184,7 @@ struct FinTransferWh {
 }
 
 #[derive(Debug, BorshDeserialize)]
+#[cfg_attr(test, derive(borsh::BorshSerialize))]
 struct InitTransferWh {
     payload_type: ProofKind,
     sender: OmniAddress,
@@ -196,8 +208,10 @@ impl TryInto<InitTransferMessage> for ParsedVAA {
         }
 
         let emitter_chain = self.emitter_chain_kind()?;
-        require_emitter_chain(&transfer.token_address, emitter_chain, "token_address")?;
-        require_emitter_chain(&transfer.sender, emitter_chain, "sender")?;
+        require_emitter_chain_with_warn(&transfer.token_address, emitter_chain, "token_address")?;
+        if let Err(err) = require_emitter_chain(&transfer.sender, emitter_chain, "sender") {
+            env::log_str(&format!("WARN: {err}"));
+        }
 
         Ok(InitTransferMessage {
             token: transfer.token_address,
@@ -226,7 +240,7 @@ impl TryInto<FinTransferMessage> for ParsedVAA {
         }
 
         let emitter_chain = self.emitter_chain_kind()?;
-        require_emitter_chain(&transfer.token_address, emitter_chain, "token_address")?;
+        require_emitter_chain_with_warn(&transfer.token_address, emitter_chain, "token_address")?;
 
         Ok(FinTransferMessage {
             transfer_id: transfer.transfer_id,
@@ -248,7 +262,7 @@ impl TryInto<DeployTokenMessage> for ParsedVAA {
         }
 
         let emitter_chain = self.emitter_chain_kind()?;
-        require_emitter_chain(
+        require_emitter_chain_with_warn(
             &parsed_payload.token_address,
             emitter_chain,
             "token_address",
@@ -275,7 +289,7 @@ impl TryInto<LogMetadataMessage> for ParsedVAA {
         }
 
         let emitter_chain = self.emitter_chain_kind()?;
-        require_emitter_chain(
+        require_emitter_chain_with_warn(
             &parsed_payload.token_address,
             emitter_chain,
             "token_address",
@@ -293,7 +307,15 @@ impl TryInto<LogMetadataMessage> for ParsedVAA {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChainKind, ParsedVAA};
+    use super::{ChainKind, InitTransferWh, ParsedVAA};
+    use near_sdk::{
+        test_utils::{get_logs, VMContextBuilder},
+        testing_env,
+    };
+    use omni_types::{
+        prover_result::{InitTransferMessage, ProofKind},
+        OmniAddress,
+    };
 
     const fn expected_ids(chain_kind: ChainKind) -> &'static [u16] {
         match chain_kind {
@@ -337,6 +359,25 @@ mod tests {
         }
     }
 
+    fn setup_test_env() {
+        testing_env!(VMContextBuilder::new().build());
+    }
+
+    fn init_transfer_payload(sender: OmniAddress, token_address: OmniAddress) -> Vec<u8> {
+        borsh::to_vec(&InitTransferWh {
+            payload_type: ProofKind::InitTransfer,
+            sender,
+            token_address,
+            origin_nonce: 7,
+            amount: 100,
+            fee: 1,
+            native_fee: 0,
+            recipient: "eth:0x3333333333333333333333333333333333333333".to_owned(),
+            message: "legacy-payload".to_owned(),
+        })
+        .unwrap()
+    }
+
     #[test]
     fn emitter_chain_kind_declared_ids_expected_chain_kinds() {
         for chain_kind in all_chain_kinds() {
@@ -359,5 +400,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn init_transfer_sender_chain_mismatch_is_fail_open() {
+        setup_test_env();
+
+        let sender: OmniAddress = "bnb:0x2222222222222222222222222222222222222222"
+            .parse()
+            .unwrap();
+        let token_address: OmniAddress = "eth:0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+
+        let result: InitTransferMessage =
+            vaa(2, init_transfer_payload(sender.clone(), token_address))
+                .try_into()
+                .expect("sender mismatch should only be logged");
+
+        assert_eq!(result.sender, sender);
+        assert!(get_logs()
+            .iter()
+            .any(|log| log.contains("WARN: Invalid sender chain")));
+    }
+
+    #[test]
+    fn init_transfer_token_address_chain_mismatch_still_rejects() {
+        setup_test_env();
+
+        let sender: OmniAddress = "eth:0x2222222222222222222222222222222222222222"
+            .parse()
+            .unwrap();
+        let token_address: OmniAddress = "bnb:0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+
+        let result: Result<InitTransferMessage, String> =
+            vaa(2, init_transfer_payload(sender, token_address)).try_into();
+        assert_eq!(
+            result,
+            Err("Invalid token_address chain: expected eth, got bnb".to_owned())
+        );
+        assert!(get_logs()
+            .iter()
+            .any(|log| log.contains("WARN: Invalid token_address chain")));
     }
 }

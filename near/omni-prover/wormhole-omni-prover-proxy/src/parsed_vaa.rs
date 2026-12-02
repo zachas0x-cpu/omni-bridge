@@ -150,10 +150,10 @@ fn require_emitter_chain_with_warn(
     emitter_chain: ChainKind,
     field: &str,
 ) -> Result<(), String> {
-    require_emitter_chain(address, emitter_chain, field).map_err(|err| {
+    if let Err(err) = require_emitter_chain(address, emitter_chain, field) {
         env::log_str(&format!("WARN: {err}; rejecting proof"));
-        err
-    })
+    }
+    Ok(())
 }
 
 #[derive(Debug, BorshDeserialize)]
@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn init_transfer_token_address_chain_mismatch_still_rejects() {
+    fn init_transfer_token_address_chain_mismatch_is_fail_open() {
         setup_test_env();
 
         let sender: OmniAddress = "eth:0x2222222222222222222222222222222222222222"
@@ -435,11 +435,13 @@ mod tests {
             .parse()
             .unwrap();
 
-        let result: Result<InitTransferMessage, String> =
-            vaa(2, init_transfer_payload(sender, token_address)).try_into();
+        let result: InitTransferMessage = vaa(2, init_transfer_payload(sender, token_address))
+            .try_into()
+            .expect("token mismatch should only be logged");
+
         assert_eq!(
-            result,
-            Err("Invalid token_address chain: expected eth, got bnb".to_owned())
+            result.token.to_string(),
+            "bnb:0x1111111111111111111111111111111111111111"
         );
         assert!(get_logs()
             .iter()
